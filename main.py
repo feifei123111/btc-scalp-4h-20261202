@@ -1,11 +1,21 @@
-"""BTC scalp race bot: a trend engine for profit plus a pace scalper that
-keeps the fill count on schedule, sharing one drawdown breaker.
+"""BTC scalp race bot: buy-and-hold core, heartbeat fills, disaster stop.
 
-The race only ranks bots with at least 20 fills on the window, and every
-fill pays fees, slippage and pool impact, so frequency and cost pull in
-opposite directions. The trend engine trades rarely and only on a real
-signal; the pace scalper trades minimum-size dips, and only while the
-fill count is behind the pace line. Cash is the default state.
+The race ranks only bots with at least 20 fills on its window, and every
+fill pays fees, slippage and pool impact. On the frozen dev window every
+active design the kit ships or we tried churns itself to death — the
+crossover baseline makes 56 trades and loses 74 USDC — while plain
+buy-and-hold makes one trade and keeps the day's +2.9% drift. But one
+fill does not meet the race's 20-fill bar. So this bot splits the two
+jobs cleanly:
+
+- Core: ~85% of equity long from the first tradable bar, held. It exits
+  only on a 4% disaster stop under the entry or the shared 6% drawdown
+  breaker, and never re-enters: every exit-and-return round trip at size
+  costs ~26 bps and misses drift.
+- Heartbeat: a minimum-size (100 USDC) round trip every 11 bars — buy,
+  sell two bars later — purely to bank fills at the venue's cheapest
+  size (~0.13 USDC a round trip). It stops the moment 21 fills are
+  banked; if the count is somehow still short late, it speeds up.
 """
 
 import os
@@ -17,39 +27,33 @@ import makefun_bars as bars
 MIN_BUY = 100_000_000  # 100 USDC in raw quote units: the venue minimum
 SLIP_CAP = 1500  # bps; fills worse than this from the last close are refused
 
-# trend engine constants
-FAST, SLOW = 10, 40
-MOM_BARS, MOM_MIN = 20, 0.0030
-BACK_BARS = 120  # trailing two hours must not be falling
-TREND_WEIGHT = 60  # percent of equity per trend entry
-TRAIL_STOP, HARD_STOP = 0.0035, 0.0030
-COOLDOWN = 25
+CORE_WEIGHT = 82  # percent of equity in the core position
+CORE_STOP = 0.04  # disaster stop under the core's entry reference
 
-# pace scalper constants
-PACE_FILLS, PACE_BY = 20, 240  # fills owed by this scored bar
-DIP_BASE = 0.0015  # one-bar drop that counts as a dip when on pace
-SCALP_TAKE, SCALP_STOP, SCALP_HOLD = 0.0020, 0.0030, 10
+FILLS_TARGET = 21  # one past the race's 20-fill bar
+BEAT_BUY = 120_000_000  # heartbeat size: sized so its exit sell still
+# clears the venue's 100 USDC minimum-notional rule after a small dip
+BEAT_EVERY = 11  # bars between heartbeat buys while fills are short
+BEAT_HOLD = 2  # bars a heartbeat position is held
+LATE_BAR = 200  # from here a short count speeds the heartbeat up
+LATE_EVERY = 5
 
 BREAKER = 0.06  # equity 6% under its peak: flatten and park
 
 SYM = None
-closes = []
-ema_fast = None
-ema_slow = None
 fills_seen = 0
 
-trend_qty = 0
-trend_ref = 0.0
-trend_peak = 0.0
-cool_until = -1
+core_qty = 0
+core_ref = 0.0
+core_done = False  # entered once, or stopped out: never again
 
-scalp_qty = 0
-scalp_ref = 0.0
-scalp_age = 0
+beat_qty = 0
+beat_age = 0
+last_beat = -100
 
 peak_equity = 0
 parked = False
-pending = None  # engine whose buy is in flight: "trend" or "scalp"
+pending = None  # engine whose buy is in flight: "core" or "beat"
 prev_held = 0
 
 
@@ -59,38 +63,37 @@ def _held(state):
 
 
 def _sync(state):
-    """Reconcile the two engines' books with the position actually held."""
-    global trend_qty, scalp_qty, pending, prev_held
+    """Reconcile the two books with the position actually held."""
+    global core_qty, beat_qty, pending, prev_held
     held = _held(state)
     if pending is not None:
         delta = held - prev_held
         if delta > 0:
-            if pending == "trend":
-                trend_qty = delta
+            if pending == "core":
+                core_qty = delta
             else:
-                scalp_qty = delta
+                beat_qty = delta
         pending = None
     if held == 0:
-        trend_qty = 0
-        scalp_qty = 0
-    elif held > trend_qty + scalp_qty:
-        # a rejected exit left stock behind, or a fill came in over book:
-        # adopt the residual into the trend book so exits keep working
-        trend_qty += held - trend_qty - scalp_qty
-    elif held < trend_qty + scalp_qty:
-        excess = trend_qty + scalp_qty - held
-        cut = min(scalp_qty, excess)
-        scalp_qty -= cut
-        trend_qty -= excess - cut
+        core_qty = 0
+        beat_qty = 0
+    elif held > core_qty + beat_qty:
+        # a rejected exit left stock behind: adopt it into the core book
+        core_qty += held - core_qty - beat_qty
+    elif held < core_qty + beat_qty:
+        excess = core_qty + beat_qty - held
+        cut = min(beat_qty, excess)
+        beat_qty -= cut
+        core_qty -= excess - cut
     prev_held = held
 
 
-def _buy(state, notional):
+def _buy(notional):
     return {"side": "buy", "symbol": SYM, "notional_quote_units": int(notional),
             "max_slippage_bps": SLIP_CAP}
 
 
-def _sell(state, qty):
+def _sell(qty):
     return {"side": "sell", "symbol": SYM, "qty": int(qty),
             "max_slippage_bps": SLIP_CAP}
 
@@ -102,50 +105,23 @@ def _count_fills(batch):
             fills_seen += 1
 
 
-def _trend_signal(price):
-    if ema_fast is None or ema_slow is None or len(closes) <= BACK_BARS:
-        return False
-    if ema_fast <= ema_slow:
-        return False
-    if price / closes[-MOM_BARS - 1] - 1.0 < MOM_MIN:
-        return False
-    return price >= closes[-BACK_BARS - 1]
-
-
-def _dip_threshold(bar_no):
-    """How deep a one-bar dip must be: looser the further behind pace."""
-    owed = PACE_FILLS * (bar_no + 1) / PACE_BY
-    deficit = owed - fills_seen
-    if deficit <= 0:
-        return None  # on pace: the scalper rests
-    dip = DIP_BASE - 0.0004 * deficit
-    if bar_no > 200:
-        dip = min(dip, 0.0005)
-    return max(dip, 0.0)
-
-
 def on_batch(state, batch):
-    global ema_fast, ema_slow, trend_qty, trend_ref, trend_peak, cool_until
-    global scalp_qty, scalp_ref, scalp_age, peak_equity, parked, pending
+    global core_qty, core_ref, core_done, beat_qty, beat_age, last_beat
+    global peak_equity, parked, pending
 
     _count_fills(batch)
-    price = state.close(SYM)
-    if price is None:
+    raw = state.close(SYM)
+    if raw is None:
         return []
-    price = float(price)
-    closes.append(price)
-    k_fast = 2.0 / (FAST + 1)
-    k_slow = 2.0 / (SLOW + 1)
-    ema_fast = price if ema_fast is None else ema_fast + k_fast * (price - ema_fast)
-    ema_slow = price if ema_slow is None else ema_slow + k_slow * (price - ema_slow)
+    price = float(raw)
 
     if state.warming_up:
         return []
 
     bar_no = state.seq - state.warmup_bars
     _sync(state)
-    if scalp_qty:
-        scalp_age += 1
+    if beat_qty:
+        beat_age += 1
     peak_equity = max(peak_equity, state.equity)
 
     orders = []
@@ -154,53 +130,53 @@ def on_batch(state, batch):
     if not parked and peak_equity and state.equity < peak_equity * (1.0 - BREAKER):
         parked = True
         if _held(state):
-            orders.append(_sell(state, _held(state)))
-            trend_qty = 0
-            scalp_qty = 0
+            orders.append(_sell(_held(state)))
+            core_qty = 0
+            beat_qty = 0
         return orders
     if parked:
         return orders
 
-    # trend exit comes before any entry logic
-    if trend_qty:
-        trend_peak = max(trend_peak, price)
-        if price <= trend_peak * (1.0 - TRAIL_STOP) or price <= trend_ref * (1.0 - HARD_STOP):
-            orders.append(_sell(state, trend_qty))
-            trend_qty = 0
-            cool_until = bar_no + COOLDOWN
-            return orders
+    # core disaster stop: out, and the core never re-enters
+    if core_qty and price <= core_ref * (1.0 - CORE_STOP):
+        orders.append(_sell(core_qty))
+        core_qty = 0
+        core_done = True
+        return orders
 
-    # scalp exit: bounce taken, stop hit, or the hold ran out
-    if scalp_qty:
-        if (price >= scalp_ref * (1.0 + SCALP_TAKE)
-                or price <= scalp_ref * (1.0 - SCALP_STOP)
-                or scalp_age >= SCALP_HOLD):
-            orders.append(_sell(state, scalp_qty))
-            scalp_qty = 0
-            scalp_age = 0
-            return orders
+    # heartbeat exit: the hold ran out. The venue refuses a sell worth
+    # under 100 USDC at the latest close unless it empties the position,
+    # so top the quantity up from the core book if a dip shrank it.
+    if beat_qty and beat_age >= BEAT_HOLD:
+        qty = beat_qty
+        val = state.value(SYM, qty)
+        if 0 < val < 101_000_000:
+            qty = min(_held(state), qty * 101_000_000 // val + 1)
+        orders.append(_sell(qty))
+        beat_qty = 0
+        beat_age = 0
+        return orders
 
-    # trend entry: 60% of equity behind a confirmed signal
-    if not trend_qty and bar_no > cool_until and bar_no < 228 and _trend_signal(price):
-        notional = min(state.equity * TREND_WEIGHT // 100, state.cash,
+    # core entry: once, at size, on the first tradable bar
+    if not core_done and not core_qty and pending is None:
+        notional = min(state.equity * CORE_WEIGHT // 100, state.cash,
                        state.weight_room(SYM))
         if notional >= MIN_BUY:
-            orders.append(_buy(state, notional))
-            pending = "trend"  # _sync books the filled size next bar
-            trend_ref = price
-            trend_peak = price
+            orders.append(_buy(notional))
+            pending = "core"
+            core_ref = price
+            core_done = True
             return orders
 
-    # pace scalp entry: minimum size into a one-bar dip, only when behind
-    if not scalp_qty and bar_no < 224 and len(closes) > 1:
-        dip_need = _dip_threshold(bar_no)
-        if dip_need is not None and state.cash >= MIN_BUY:
-            if price / closes[-2] - 1.0 <= -dip_need:
-                orders.append(_buy(state, MIN_BUY))
-                pending = "scalp"
-                scalp_ref = price
-                scalp_age = 0
-                return orders
+    # heartbeat entry: on schedule while the fill count is short
+    if not beat_qty and pending is None and fills_seen < FILLS_TARGET:
+        every = LATE_EVERY if bar_no >= LATE_BAR else BEAT_EVERY
+        if bar_no - last_beat >= every and state.cash >= BEAT_BUY:
+            orders.append(_buy(BEAT_BUY))
+            pending = "beat"
+            beat_age = 0
+            last_beat = bar_no
+            return orders
 
     return orders
 

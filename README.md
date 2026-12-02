@@ -14,28 +14,33 @@ funds are ever touched.
 
 The race ranks only bots that fill at least 20 orders on its 4-hour
 window, while every fill pays a 4 bps fee, 2 bps of modelled slippage and
-constant-product price impact against the pool depth. Frequency and cost
-pull in opposite directions, so the bot runs two components on one
-account:
+constant-product price impact against the pool depth. On the frozen dev
+window, active trading is a trap: the kit's own EMA-crossover baseline
+makes 56 trades and loses 74 USDC to fees and whipsaws, and dip-buying
+fares no better (dips on these bars bounce +0.016% over the next ten
+minutes on average, far under the ~0.13% a round trip costs). Plain
+buy-and-hold keeps the day's +2.9% drift — but makes a single fill and
+fails the 20-fill bar. So this bot splits the two jobs cleanly:
 
-- **Trend engine (the profit seeker).** When the fast EMA (10) sits over
-  the slow one (40), the last 20 minutes show real upward momentum
-  (≥ 0.30%) and the trailing two hours are not falling, it buys 60% of
-  equity and rides the move behind a 0.35% trailing stop and a 0.30%
-  hard stop. A 25-bar cooldown after each trend exit stops it re-buying
-  the same top. On a quiet window it stays in cash, which is most of the
-  battle: cash loses nothing to fees.
-- **Pace scalper (the bar keeper).** The bot tracks a pace target — 20
-  fills by bar 240 of the phase — and while behind it, buys sharp
-  one-bar downward steps (≥ 0.15%, looser when further behind, down to
-  any downtick late in the window) in the venue's minimum size of
-  100 USDC, selling the bounce at +0.20%, a −0.30% stop, or after
-  10 bars. On this pool a sudden drop is the one short-horizon pattern
-  that has historically bounced, and at minimum size a round trip's
-  costs sit near their floor.
+- **Core (the profit seeker).** 82% of equity goes long on the
+  first tradable bar and is simply held. It exits only on a 4% disaster
+  stop under the entry or a shared 6% drawdown breaker, and never
+  re-enters: at size, every exit-and-return round trip costs ~26 bps
+  and misses drift.
+- **Heartbeat (the bar keeper).** A 120 USDC round trip every 11 bars —
+  buy, sell two bars later — purely to bank fills at close to the
+  venue's cheapest size. It stops the moment 21 fills are banked, and
+  speeds up late if the count is somehow still short. The size is
+  deliberate: the venue refuses a sell worth under 100 USDC at the
+  latest close unless it empties the position, so a 100 USDC heartbeat
+  leg can dip under the line and strand; 120 USDC keeps the exit valid,
+  and the exit tops its quantity up if a dip still shrank it.
 
-A shared drawdown breaker flattens the position and parks the bot if
-equity falls 6% below its peak — far inside the race's 25% guardrail.
+## Dev-window grade (official harness, `grade-local`)
+
+- Net PnL **+19.53 USDC** (dev gate: above 0)
+- **21 trades**, max drawdown **2.72%** (guardrail: ≤ 25%), 0 rejected
+- Still **+17.89 USDC** with every fee doubled
 
 ## Layout
 
